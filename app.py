@@ -47,25 +47,29 @@ if st.button("Generate Report", type="primary"):
         last_event = ""
         final_result = None
 
-        with st.status("Research agents are working...", expanded=True) as status:
-            for state in research_app.stream(
-                initial_state,
-                stream_mode="values"
-            ):
-                final_result = state
+        try:
+            with st.status("Research agents are working...", expanded=True) as status:
+                for state in research_app.stream(
+                    initial_state,
+                    stream_mode="values"
+                ):
+                    final_result = state
 
-                if state["events"]:
-                    event = state["events"][-1]
+                    if state["events"]:
+                        event = state["events"][-1]
 
-                    if event != last_event:
-                        status.write(event)
-                        last_event = event
+                        if event != last_event:
+                            status.write(event)
+                            last_event = event
 
-            status.update(
-                label="Research complete",
-                state="complete",
-                expanded=False
-            )
+                status.update(
+                    label="Research complete",
+                    state="complete",
+                    expanded=False
+                )
+        except Exception as error:
+            st.error(f"Research failed: {error}")
+            st.stop()
 
         st.divider()
         st.markdown(final_result["report"])
