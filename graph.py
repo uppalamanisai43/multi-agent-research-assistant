@@ -2,7 +2,7 @@ from typing import TypedDict, List, Dict
 import time
 
 import streamlit as st
-from groq import RateLimitError
+from groq import RateLimitError, NotFoundError, BadRequestError
 from langgraph.graph import StateGraph, END
 from langchain_groq import ChatGroq
 from tavily import TavilyClient
@@ -21,11 +21,46 @@ class ResearchState(TypedDict):
     events: List[str]
 
 
-llm = ChatGroq(
-    model="groq/compound-mini",
-    api_key=st.secrets["GROQ_API_KEY"],
-    max_tokens=500
-)
+# Groq retires models regularly (groq/compound-mini shut down 09/21/26 and
+# qwen/qwen3.6-27b on 09/14/26), so try several models in order and let an
+# optional GROQ_MODEL secret override the first choice.
+# Current list: https://console.groq.com/docs/deprecations
+DEFAULT_MODELS = [
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
+]
+
+
+def _model_list() -> List[str]:
+    models = list(DEFAULT_MODELS)
+    custom = st.secrets.get("GROQ_MODEL", "")
+    if custom:
+        models = [custom] + [m for m in models if m != custom]
+    return models
+
+
+_llm_cache = {}
+
+
+def get_llm(model: str, max_tokens: int) -> ChatGroq:
+    key = (model, max_tokens)
+    if key not in _llm_cache:
+        kwargs = {}
+        if model.startswith("openai/gpt-oss"):
+            # Reasoning tokens count toward max_tokens; keep them small so the
+            # visible answer is not cut off or left empty.
+            kwargs["reasoning_effort"] = "low"
+        _llm_cache[key] = ChatGroq(
+            model=model,
+            api_key=st.secrets["GROQ_API_KEY"],
+            max_tokens=max_tokens,
+            temperature=0.3,
+            max_retries=0,
+            **kwargs
+        )
+    return _llm_cache[key]
+
 
 tavily = TavilyClient(
     api_key=st.secrets["TAVILY_API_KEY"]
@@ -38,16 +73,32 @@ def remove_thinking(text: str) -> str:
     return text.strip()
 
 
-def ask_llm(prompt: str) -> str:
-    for attempt in range(3):
-        try:
-            return remove_thinking(llm.invoke(prompt).content)
-        except RateLimitError:
-            if attempt == 2:
-                raise
-            time.sleep(8)
+def ask_llm(prompt: str, max_tokens: int = 1500) -> str:
+    last_error = None
 
-    raise RuntimeError("Unable to receive an LLM response.")
+    for model in _model_list():
+        llm = get_llm(model, max_tokens)
+
+        for attempt in range(3):
+            try:
+                text = remove_thinking(llm.invoke(prompt).content or "")
+                if text:
+                    return text
+                last_error = RuntimeError(f"{model} returned an empty reply.")
+                break
+            except RateLimitError as error:
+                last_error = error
+                if attempt < 2:
+                    time.sleep(8 * (attempt + 1))
+            except (NotFoundError, BadRequestError) as error:
+                # Model retired or parameter not supported: try the next model.
+                last_error = error
+                break
+
+    raise RuntimeError(
+        "No Groq model could answer. Check the model names at "
+        "https://console.groq.com/docs/deprecations"
+    ) from last_error
 
 
 def planner(state: ResearchState):
@@ -80,7 +131,11 @@ QUERIES:
 """
 
     response = ask_llm(prompt)
-    plan_part, query_part = response.split("QUERIES:", 1)
+
+    if "QUERIES:" in response:
+        plan_part, query_part = response.split("QUERIES:", 1)
+    else:
+        plan_part, query_part = response, ""
 
     queries = [
         line.lstrip("- ").strip()
@@ -90,7 +145,7 @@ QUERIES:
 
     return {
         "plan": plan_part.replace("PLAN:", "").strip(),
-        "queries": queries[:3],
+        "queries": queries[:3] or [state["topic"]],
         "events": state.get("events", []) + [
             "Planner created the research plan."
         ]
@@ -101,11 +156,14 @@ def researcher(state: ResearchState):
     collected_sources = []
 
     for query in state["queries"]:
-        response = tavily.search(
-            query=query,
-            search_depth="basic",
-            max_results=2
-        )
+        try:
+            response = tavily.search(
+                query=query,
+                search_depth="basic",
+                max_results=2
+            )
+        except Exception:
+            continue
 
         for item in response.get("results", []):
             collected_sources.append({
@@ -211,7 +269,7 @@ Sources:
 """
 
     return {
-        "report": ask_llm(prompt),
+        "report": ask_llm(prompt, max_tokens=3000),
         "events": state["events"] + ["Writer generated the final report."]
     }
 
